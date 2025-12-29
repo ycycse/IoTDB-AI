@@ -1,0 +1,8 @@
+include README.md
+include QUICKSTART.md
+include ARCHITECTURE.md
+include LICENSE
+include requirements.txt
+recursive-include examples *.py
+recursive-include tests *.py
+
