@@ -120,7 +120,6 @@ class TsFileDataset(Dataset):
                         'window_count': window_count,
                         'window_start': total_windows,
                         'window_end': total_windows + window_count,
-                        'data': None,
                         'reader': reader  # Keep reader reference
                     }
                     self.series_index.append(series_info)
@@ -132,17 +131,16 @@ class TsFileDataset(Dataset):
             raise ValueError("No valid time series found in the provided TsFiles")
     
     def _preload_data(self):
-        """Preload all data into memory"""
+        """Preload all data into memory using TsFileReader's cache"""
         print(f"Preloading {len(self.series_index)} time series into memory...")
-        
+
         for series_info in self.series_index:
             reader = series_info['reader']
             series_path = series_info['series_path']
-            
-            # Read complete series
-            data = reader.read_series(series_path)
-            series_info['data'] = np.array(data, dtype=np.float32)
-        
+
+            # Use reader's cache_series_data method for unified caching
+            reader.cache_series_data(series_path)
+
         print(f"Preloading complete. Total windows: {self.total_windows}")
     
     def _locate_series(self, index: int) -> Tuple[dict, int]:
@@ -188,19 +186,14 @@ class TsFileDataset(Dataset):
         data_start = local_window_idx * self.window_stride
         data_end = data_start + self.seq_len + self.pred_len
         
-        # Get data
-        if series_info['data'] is not None:
-            # Get from preloaded data
-            data_window = series_info['data'][data_start:data_end]
-        else:
-            # Read from file
-            reader = series_info['reader']
-            data_window = reader.read_series_range(
-                series_info['series_path'],
-                start=data_start,
-                end=data_end
-            )
-            data_window = np.array(data_window, dtype=np.float32)
+        # Get data from reader (handles both cached and lazy loading)
+        reader = series_info['reader']
+        data_window = reader.read_series_range(
+            series_info['series_path'],
+            start=data_start,
+            end=data_end
+        )
+        data_window = np.array(data_window, dtype=np.float32)
         
         # Split into input and target sequences
         input_seq = torch.from_numpy(data_window[:self.seq_len])

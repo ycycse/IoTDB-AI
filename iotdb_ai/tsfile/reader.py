@@ -59,15 +59,17 @@ class TsFileReader:
     def _cache_metadata(self):
         """
         Cache metadata for fast access
-        
+
         Scans the TsFile to build:
         - series_paths: List of all time series paths
-        - series_info: Mapping from path to data length and other info
+        - series_info: Mapping from path to metadata (length, min_time, max_time, table_name, column_name)
+        - _timestamps_cache: Mapping from series_path to timestamp array (for index-to-time conversion)
         """
         self.series_paths = []
         self.series_info = {}
-        self._series_data_cache = {}
-        
+        self._timestamps_cache = {}  # series_path -> np.array of timestamps
+        self._series_data_cache = {}  # Optional cache for preloaded data
+
         try:
             # Try table model first (primary approach)
             self._cache_metadata_table_model()
@@ -81,70 +83,67 @@ class TsFileReader:
     def _cache_metadata_table_model(self):
         """
         Cache metadata using table model query
-        
         Based on official tsfile API: https://tsfile.apache.org/
         """
         # Get all table schemas
         table_schemas = self._reader.get_all_table_schemas()
-        
+
         if not table_schemas:
             raise ValueError("No tables found in TsFile")
-        
+
         self.series_paths = []
-        temp_data = {}
-        
+
         for table_name in table_schemas.keys():
             # Get table schema to extract column information
             table_schema = self._reader.get_table_schema(table_name)
-            
-            # Get all column names from schema
+
+            # Get all column names from schema (excluding time column)
             all_columns = []
             column_schemas = table_schema.get_columns()
-            
+
             for col_schema in column_schemas:
                 col_name = col_schema.get_column_name()
                 # Skip time column and only include FIELD columns (not TAG)
                 if col_name.lower() != 'time':
                     all_columns.append(col_name)
-            
+
             if not all_columns:
                 continue
-            
-            # Query table data with all field columns
-            # API: query_table(table_name, column_names)
-            with self._reader.query_table(table_name, all_columns) as result_set:
-                # Use read_data_frame() for efficient data reading
-                # This is the recommended approach from tsfile documentation
-                df = result_set.read_data_frame()
-                
-                # Process each column
-                for col in df.columns:
-                    if col.lower() == 'time':
-                        continue
-                    
-                    series_path = f"{table_name}.{col}"
-                    self.series_paths.append(series_path)
-                    
-                    # Convert to numpy array and store
-                    try:
-                        data_array = df[col].astype(float).values
-                        temp_data[series_path] = data_array.tolist()
-                    except (TypeError, ValueError) as e:
-                        # Skip non-numeric columns
-                        print(f"Warning: Skipping non-numeric column {col}: {e}")
-                        continue
-        
+
+            # Query only the first column to get timestamps (all columns share the same timestamps)
+            # Use streaming read to handle large datasets
+            with self._reader.query_table(table_name, [all_columns[0]]) as result_set:
+                timestamps_list = []
+                while True:
+                    df = result_set.read_data_frame(max_row_num=65536)
+                    if df.empty:
+                        break
+                    time_col = 'Time' if 'Time' in df.columns else 'time'
+                    timestamps_list.append(df[time_col].values)
+                timestamps = np.concatenate(timestamps_list) if timestamps_list else np.array([])
+
+            if len(timestamps) == 0:
+                continue
+
+            # Build metadata for each column
+            for col in all_columns:
+                series_path = f"{table_name}.{col}"
+                self.series_paths.append(series_path)
+
+                # Cache timestamps (shared reference for columns in same table)
+                self._timestamps_cache[series_path] = np.array(timestamps, dtype=np.int64)
+
+                # Build series info with metadata only
+                self.series_info[series_path] = {
+                    'length': len(timestamps),
+                    'min_time': int(timestamps[0]),
+                    'max_time': int(timestamps[-1]),
+                    'table_name': table_name,
+                    'column_name': col
+                }
+
         if not self.series_paths:
             raise ValueError("No valid numeric series found in TsFile")
-        
-        # Build series info
-        for path in self.series_paths:
-            data_list = temp_data.get(path, [])
-            self.series_info[path] = {
-                'length': len(data_list),
-                'cached': True
-            }
-            self._series_data_cache[path] = np.array(data_list, dtype=np.float32)
     
     def get_all_series(self) -> List[str]:
         """
@@ -173,22 +172,23 @@ class TsFileReader:
     def read_series(self, series_path: str) -> List[float]:
         """
         Read complete time series data
-        
+
         Args:
             series_path: Time series path
-        
+
         Returns:
             List of data points
         """
         if series_path not in self.series_info:
             raise ValueError(f"Series not found: {series_path}")
-        
+
         # Return cached data if available
         if series_path in self._series_data_cache:
             return self._series_data_cache[series_path].tolist()
-        
-        # Should not reach here if metadata was cached properly
-        raise ValueError(f"Data not cached for series: {series_path}")
+
+        # Lazy loading: read full series using read_series_range
+        length = self.series_info[series_path]['length']
+        return self.read_series_range(series_path, 0, length)
     
     def read_series_range(
         self,
@@ -198,18 +198,75 @@ class TsFileReader:
     ) -> List[float]:
         """
         Read specified range of time series
-        
+
         Args:
             series_path: Time series path
             start: Start index (inclusive)
             end: End index (exclusive)
-        
+
         Returns:
             List of data points
         """
-        # For performance, read full series then slice
-        # In practice, this could be optimized to read only the specified range
-        full_data = self.read_series(series_path)
-        return full_data[start:end]
+        if series_path not in self.series_info:
+            raise ValueError(f"Series not found: {series_path}")
+
+        # If data is cached, return from cache
+        if series_path in self._series_data_cache:
+            return self._series_data_cache[series_path][start:end].tolist()
+
+        # Lazy loading: query data by time range
+        info = self.series_info[series_path]
+        timestamps = self._timestamps_cache[series_path]
+
+        # Get time range from indices
+        start_time = int(timestamps[start])
+        end_time = int(timestamps[end - 1])
+
+        # Query data using time range
+        with self._reader.query_table(
+            info['table_name'],
+            [info['column_name']],
+            start_time=start_time,
+            end_time=end_time
+        ) as result_set:
+            data_list = []
+            while True:
+                df = result_set.read_data_frame(max_row_num=65536)
+                if df.empty:
+                    break
+                data_list.append(df[info['column_name']].astype(float).values)
+
+            if data_list:
+                return np.concatenate(data_list).tolist()
+            return []
+
+    def cache_series_data(self, series_path: str):
+        """
+        Explicitly cache data for a series (for preload mode)
+
+        Args:
+            series_path: Time series path to cache
+
+        This method loads the entire series into memory for faster subsequent access.
+        Use this when you want to preload specific series for repeated access.
+        """
+        if series_path not in self.series_info:
+            raise ValueError(f"Series not found: {series_path}")
+
+        if series_path not in self._series_data_cache:
+            data = self.read_series(series_path)
+            self._series_data_cache[series_path] = np.array(data, dtype=np.float32)
+
+    def is_series_cached(self, series_path: str) -> bool:
+        """
+        Check if a series data is cached in memory
+
+        Args:
+            series_path: Time series path
+
+        Returns:
+            True if data is cached, False otherwise
+        """
+        return series_path in self._series_data_cache
     
 
