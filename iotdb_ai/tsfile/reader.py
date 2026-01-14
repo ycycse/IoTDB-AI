@@ -85,6 +85,10 @@ class TsFileReader:
         Cache metadata using table model query
         Based on official tsfile API: https://tsfile.apache.org/
         """
+        # Column category constants
+        CATEGORY_TAG = 0
+        CATEGORY_FIELD = 1
+
         # Get all table schemas
         table_schemas = self._reader.get_all_table_schemas()
 
@@ -97,22 +101,22 @@ class TsFileReader:
             # Get table schema to extract column information
             table_schema = self._reader.get_table_schema(table_name)
 
-            # Get all column names from schema (excluding time column)
-            all_columns = []
+            # Get only FIELD columns (category=1), skip TAG columns (category=0)
+            field_columns = []
             column_schemas = table_schema.get_columns()
 
             for col_schema in column_schemas:
                 col_name = col_schema.get_column_name()
-                # Skip time column and only include FIELD columns (not TAG)
-                if col_name.lower() != 'time':
-                    all_columns.append(col_name)
+                col_category = col_schema.get_category()
 
-            if not all_columns:
+                if col_name.lower() != 'time' and col_category == CATEGORY_FIELD:
+                    field_columns.append(col_name)
+
+            if not field_columns:
                 continue
 
-            # Query only the first column to get timestamps (all columns share the same timestamps)
-            # Use streaming read to handle large datasets
-            with self._reader.query_table(table_name, [all_columns[0]]) as result_set:
+            # Query the first FIELD column to get timestamps
+            with self._reader.query_table(table_name, [field_columns[0]]) as result_set:
                 timestamps_list = []
                 while True:
                     df = result_set.read_data_frame(max_row_num=65536)
@@ -125,8 +129,8 @@ class TsFileReader:
             if len(timestamps) == 0:
                 continue
 
-            # Build metadata for each column
-            for col in all_columns:
+            # Build metadata for each FIELD column
+            for col in field_columns:
                 series_path = f"{table_name}.{col}"
                 self.series_paths.append(series_path)
 
