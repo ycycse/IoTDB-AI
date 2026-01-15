@@ -18,18 +18,20 @@ class TsFileReader:
     Provides a simplified interface for PyTorch Dataset integration.
     """
     
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, show_progress: bool = True):
         """
         Initialize TsFile reader
-        
+
         Args:
             file_path: TsFile file path
+            show_progress: Whether to show progress bar when loading metadata
         """
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"TsFile not found: {file_path}")
-        
+
         self.file_path = file_path
-        
+        self.show_progress = show_progress
+
         try:
             from tsfile import TsFileReader as OfficialReader
             self._reader = OfficialReader(file_path)
@@ -40,7 +42,7 @@ class TsFileReader:
             )
         except Exception as e:
             raise ValueError(f"Failed to open TsFile: {e}")
-        
+
         # Cache metadata
         self._cache_metadata()
     
@@ -96,8 +98,20 @@ class TsFileReader:
             raise ValueError("No tables found in TsFile")
 
         self.series_paths = []
+        table_names = list(table_schemas.keys())
 
-        for table_name in table_schemas.keys():
+        # Progress bar setup
+        if self.show_progress:
+            try:
+                from tqdm import tqdm
+                table_iter = tqdm(table_names, desc="Loading tables", unit="table")
+            except ImportError:
+                table_iter = table_names
+                print(f"Loading {len(table_names)} tables...")
+        else:
+            table_iter = table_names
+
+        for table_name in table_iter:
             # Get table schema to extract column information
             table_schema = self._reader.get_table_schema(table_name)
 
@@ -118,12 +132,37 @@ class TsFileReader:
             # Query the first FIELD column to get timestamps
             with self._reader.query_table(table_name, [field_columns[0]]) as result_set:
                 timestamps_list = []
+                batch_size = 65536
+                rows_read = 0
+
+                # Inner progress bar for large tables
+                if self.show_progress:
+                    try:
+                        from tqdm import tqdm
+                        pbar = tqdm(desc=f"  Reading {table_name}", unit=" rows", leave=False)
+                    except ImportError:
+                        pbar = None
+                else:
+                    pbar = None
+
                 while True:
-                    df = result_set.read_data_frame(max_row_num=65536)
+                    df = result_set.read_data_frame(max_row_num=batch_size)
                     if df.empty:
                         break
                     time_col = 'Time' if 'Time' in df.columns else 'time'
                     timestamps_list.append(df[time_col].values)
+                    rows_read += len(df)
+
+                    if pbar is not None:
+                        pbar.update(len(df))
+
+                    # If returned rows < requested, we've reached the end
+                    if len(df) < batch_size:
+                        break
+
+                if pbar is not None:
+                    pbar.close()
+
                 timestamps = np.concatenate(timestamps_list) if timestamps_list else np.array([])
 
             if len(timestamps) == 0:
@@ -234,11 +273,15 @@ class TsFileReader:
             end_time=end_time
         ) as result_set:
             data_list = []
+            batch_size = 65536
             while True:
-                df = result_set.read_data_frame(max_row_num=65536)
+                df = result_set.read_data_frame(max_row_num=batch_size)
                 if df.empty:
                     break
                 data_list.append(df[info['column_name']].astype(float).values)
+                # If returned rows < requested, we've reached the end
+                if len(df) < batch_size:
+                    break
 
             if data_list:
                 return np.concatenate(data_list).tolist()
