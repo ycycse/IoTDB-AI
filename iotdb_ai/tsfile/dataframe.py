@@ -21,6 +21,104 @@ def _format_timestamp(ts_ms: int) -> str:
         return str(ts_ms)
 
 
+class AlignedTimeseries:
+    """
+    Time-aligned multi-series query result with timestamps.
+
+    Returned by .loc[...] and df[slice/list]. Supports:
+    - result.timestamps -> np.ndarray of ms timestamps
+    - result.values -> np.ndarray of shape (rows, cols)
+    - result.series_names -> list of series name strings
+    - result[i] / result[i, j] -> index into values
+    - print(result) -> truncated table (20 rows)
+    - result.show() -> full table (no truncation)
+    - result.show(50) -> show up to 50 rows
+    """
+
+    def __init__(self, timestamps: np.ndarray, values: np.ndarray, series_names: List[str]):
+        self.timestamps = timestamps
+        self.values = values
+        self.series_names = series_names
+
+    @property
+    def shape(self):
+        return self.values.shape
+
+    def __len__(self):
+        return len(self.timestamps)
+
+    def __getitem__(self, key):
+        return self.values[key]
+
+    def _build_display(self):
+        """Pre-compute string representations for display."""
+        n_rows, n_cols = self.values.shape
+        ts_strs = [_format_timestamp(int(t)) for t in self.timestamps]
+        ts_width = max((len(s) for s in ts_strs), default=0)
+        ts_width = max(ts_width, len('timestamp'))
+
+        col_widths = []
+        val_strs = []
+        for col_idx in range(n_cols):
+            col_name = self.series_names[col_idx] if col_idx < len(self.series_names) else f'col_{col_idx}'
+            w = len(col_name)
+            col_vals = []
+            for row_idx in range(n_rows):
+                v = self.values[row_idx, col_idx]
+                s = 'NaN' if np.isnan(v) else f'{v:.2f}'
+                col_vals.append(s)
+                w = max(w, len(s))
+            val_strs.append(col_vals)
+            col_widths.append(w)
+
+        return ts_strs, ts_width, col_widths, val_strs
+
+    def _format_rows(self, ts_strs, ts_width, col_widths, val_strs, max_rows):
+        """Format rows with optional truncation."""
+        n_rows = len(ts_strs)
+        n_cols = len(col_widths)
+
+        header_parts = ['timestamp'.rjust(ts_width)]
+        for col_idx in range(n_cols):
+            col_name = self.series_names[col_idx] if col_idx < len(self.series_names) else f'col_{col_idx}'
+            header_parts.append(col_name.rjust(col_widths[col_idx]))
+        lines = ['  '.join(header_parts)]
+
+        if max_rows is None or n_rows <= max_rows:
+            show_rows = list(range(n_rows))
+        else:
+            show_rows = list(range(max_rows))
+
+        for row_idx in show_rows:
+            parts = [ts_strs[row_idx].rjust(ts_width)]
+            for col_idx in range(n_cols):
+                parts.append(val_strs[col_idx][row_idx].rjust(col_widths[col_idx]))
+            lines.append('  '.join(parts))
+
+        return f"AlignedTimeseries({n_rows} rows, {n_cols} series)\n" + '\n'.join(lines)
+
+    def __repr__(self):
+        n_rows, n_cols = self.values.shape
+        if n_rows == 0:
+            return f"AlignedTimeseries(0 rows, {n_cols} series)"
+        ts_strs, ts_width, col_widths, val_strs = self._build_display()
+        return self._format_rows(ts_strs, ts_width, col_widths, val_strs, max_rows=20)
+
+    def show(self, max_rows: Optional[int] = None):
+        """
+        Print formatted table with configurable row limit.
+
+        Args:
+            max_rows: Maximum rows to display. None for all rows.
+        """
+        n_rows, n_cols = self.values.shape
+        if n_rows == 0:
+            print(f"AlignedTimeseries(0 rows, {n_cols} series)")
+            return
+        ts_strs, ts_width, col_widths, val_strs = self._build_display()
+        print(self._format_rows(ts_strs, ts_width, col_widths, val_strs, max_rows))
+
+
 class Timeseries:
     """
     Single time series abstraction.
@@ -45,6 +143,10 @@ class Timeseries:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def timestamps(self) -> np.ndarray:
+        return self._timestamps
 
     @property
     def stats(self) -> dict:
@@ -138,14 +240,14 @@ class _LocIndexer:
     """
     Implements .loc[start_time:end_time, series_list] for time-aligned queries.
 
-    Returns np.ndarray of shape (num_timestamps, num_series).
-    Missing values are filled with NaN.
+    Returns AlignedTimeseries with timestamps, values, and series names.
     """
 
     def __init__(self, dataframe: 'TsFileDataFrame'):
         self._df = dataframe
 
-    def __getitem__(self, key):
+    def _parse_key(self, key):
+        """Parse key into (start_time, end_time, series_names)."""
         if not isinstance(key, tuple) or len(key) != 2:
             raise ValueError(
                 "loc requires exactly 2 arguments: "
@@ -185,7 +287,10 @@ class _LocIndexer:
             else:
                 raise TypeError(f"Series specifier must be int or str, got {type(s)}")
 
-        # Query each series
+        return start_time, end_time, series_names
+
+    def _query_aligned(self, start_time: int, end_time: int, series_names: List[str]):
+        """Query and align multiple series, return (timestamps, values)."""
         all_timestamps = set()
         series_data = {}
 
@@ -196,7 +301,8 @@ class _LocIndexer:
             all_timestamps.update(ts_arr.tolist())
 
         if not all_timestamps:
-            return np.array([]).reshape(0, len(series_names))
+            return (np.array([], dtype=np.int64),
+                    np.array([]).reshape(0, len(series_names)))
 
         sorted_timestamps = np.array(sorted(all_timestamps), dtype=np.int64)
         ts_index = {int(t): i for i, t in enumerate(sorted_timestamps)}
@@ -208,7 +314,12 @@ class _LocIndexer:
             for t, v in zip(ts_arr, val_arr):
                 result[ts_index[int(t)], col_idx] = v
 
-        return result
+        return sorted_timestamps, result
+
+    def __getitem__(self, key) -> 'AlignedTimeseries':
+        start_time, end_time, series_names = self._parse_key(key)
+        timestamps, values = self._query_aligned(start_time, end_time, series_names)
+        return AlignedTimeseries(timestamps, values, series_names)
 
 
 class TsFileDataFrame:
@@ -223,8 +334,26 @@ class TsFileDataFrame:
         if isinstance(paths, str):
             paths = [paths]
 
-        self._paths = []
+        # Expand directories: collect all .tsfile files within each directory
+        expanded = []
         for p in paths:
+            if os.path.isdir(p):
+                tsfiles = sorted(
+                    os.path.join(root, f)
+                    for root, _, files in os.walk(p)
+                    for f in files
+                    if f.endswith('.tsfile')
+                )
+                if not tsfiles:
+                    raise FileNotFoundError(
+                        f"No .tsfile files found in directory: {p}"
+                    )
+                expanded.extend(tsfiles)
+            else:
+                expanded.append(p)
+
+        self._paths = []
+        for p in expanded:
             if not os.path.exists(p):
                 raise FileNotFoundError(f"TsFile not found: {p}")
             self._paths.append(os.path.abspath(p))
@@ -347,10 +476,11 @@ class TsFileDataFrame:
 
     def __getitem__(self, key):
         """
-        Access time series by index, name, or slice.
+        Access time series by index, name, slice, or list.
         - tsdf[0] -> Timeseries
         - tsdf['weather.Beijing.humidity'] -> Timeseries
-        - tsdf[1:3] -> formatted string of subset
+        - tsdf[1:3] -> List[Timeseries]
+        - tsdf[[0, 1, 2]] -> List[Timeseries]
         """
         if isinstance(key, (int, np.integer)):
             key = int(key)
@@ -367,8 +497,21 @@ class TsFileDataFrame:
             return self._get_timeseries(key)
 
         elif isinstance(key, slice):
-            indices = range(*key.indices(len(self._series_list)))
-            return self._format_table(indices)
+            indices = list(range(*key.indices(len(self._series_list))))
+            return [self._get_timeseries(self._series_list[i]) for i in indices]
+
+        elif isinstance(key, list):
+            result = []
+            for k in key:
+                if not isinstance(k, (int, np.integer)):
+                    raise TypeError(f"List index must contain integers, got {type(k)}")
+                idx = int(k)
+                if idx < 0:
+                    idx = len(self._series_list) + idx
+                if idx < 0 or idx >= len(self._series_list):
+                    raise IndexError(f"Index {k} out of range [0, {len(self._series_list)})")
+                result.append(self._get_timeseries(self._series_list[idx]))
+            return result
 
         else:
             raise TypeError(f"Unsupported key type: {type(key)}")

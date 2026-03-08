@@ -1,0 +1,18 @@
+from iotdb_ai import TsFileDataFrame
+
+df9 = TsFileDataFrame("/home/yangcaiyin/workspace/IoTDB-AI/tests/data/sensor.tsfile")
+df9
+
+df2 = TsFileDataFrame("/home/yangcaiyin/workspace/IoTDB-AI/tests/data/weather_shard_02.tsfile")
+df2
+
+df92 = TsFileDataFrame(["/home/yangcaiyin/workspace/IoTDB-AI/tests/data/sensor.tsfile", "/home/yangcaiyin/workspace/IoTDB-AI/tests/data/weather_shard_02.tsfile"])
+df92
+df92[3:5]
+df92[3:5][0:5]
+
+# post train
+
+df92[5].stats
+df92.loc[1769616000000:1769702100000,['weather.Beijing.temperature']]
+df92.loc[1769616000000:1769702100000,['weather.Beijing.temperature','sensor.s2.pressure']]
