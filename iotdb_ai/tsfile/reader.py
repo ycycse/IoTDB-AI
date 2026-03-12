@@ -2,13 +2,14 @@
 High-performance TsFile Reader
 
 Optimized for time series data reading using the official tsfile package.
+Uses query_table_batch + read_arrow_batch (Arrow columnar API) for bulk reads.
 Install: pip install tsfile
 """
 
 import os
 from typing import List, Dict, Optional, Tuple
 import numpy as np
-import pandas as pd
+import pyarrow.compute as pc
 
 
 class TsFileReader:
@@ -67,7 +68,7 @@ class TsFileReader:
 
     def _cache_metadata_table_model(self):
         """
-        Cache metadata using table model query.
+        Cache metadata using table model query via Arrow batch API.
         Unified logic for tables with or without TAG columns.
         """
         CATEGORY_TAG = 0
@@ -101,75 +102,99 @@ class TsFileReader:
             # Query TAG columns + first FIELD column to discover groups and timestamps
             query_cols = tag_columns + [field_columns[0]]
 
-            all_dfs = []
-            with self._reader.query_table(table_name, query_cols) as result_set:
-                batch_size = 65536
-                # TODO: This too heavy in init phase, we must need to optmize it
-                while True:
-                    df = result_set.read_data_frame(max_row_num=batch_size)
-                    if df.empty:
-                        break
-                    all_dfs.append(df)
-                    if len(df) < batch_size:
-                        break
+            time_arrays = []
+            tag_arrays = {tc: [] for tc in tag_columns}
 
-            if not all_dfs:
+            with self._reader.query_table_batch(
+                table_name, query_cols, batch_size=65536
+            ) as rs:
+                while True:
+                    arrow_table = rs.read_arrow_batch()
+                    if arrow_table is None:
+                        break
+                    time_arrays.append(arrow_table.column('time').to_numpy())
+                    for tc in tag_columns:
+                        tag_arrays[tc].append(arrow_table.column(tc).to_numpy())
+
+            if not time_arrays:
                 continue
 
-            full_df = pd.concat(all_dfs, ignore_index=True)
-            time_col = 'Time' if 'Time' in full_df.columns else 'time'
+            all_times = np.concatenate(time_arrays).astype(np.int64)
 
             if tag_columns:
-                grouped = full_df.groupby(tag_columns, sort=False)
+                # Merge tag columns and group by unique tag combinations
+                all_tags = {tc: np.concatenate(tag_arrays[tc]) for tc in tag_columns}
+
+                # Build a composite key for grouping
+                if len(tag_columns) == 1:
+                    tag_key = all_tags[tag_columns[0]]
+                    unique_keys = np.unique(tag_key)
+                    for uk in unique_keys:
+                        mask = tag_key == uk
+                        tag_values = (uk,) if not isinstance(uk, tuple) else uk
+                        self._register_tag_group(
+                            table_name, tag_columns, tag_values,
+                            field_columns, all_times[mask]
+                        )
+                else:
+                    # Multiple tag columns: use structured approach
+                    # Convert to list of tuples for grouping
+                    n = len(all_times)
+                    tag_tuples = [
+                        tuple(all_tags[tc][i] for tc in tag_columns)
+                        for i in range(n)
+                    ]
+                    unique_tuples = list(set(tag_tuples))
+                    for ut in unique_tuples:
+                        mask = np.array([t == ut for t in tag_tuples], dtype=bool)
+                        self._register_tag_group(
+                            table_name, tag_columns, ut,
+                            field_columns, all_times[mask]
+                        )
             else:
-                # No TAG columns: single group containing all rows
-                grouped = [((), full_df)]
-
-            for group_key, group_df in grouped:
-                if isinstance(group_key, str):
-                    tag_values = (group_key,)
-                elif not isinstance(group_key, tuple):
-                    tag_values = (group_key,)
-                else:
-                    tag_values = group_key
-
-                timestamps = group_df[time_col].values.astype(np.int64)
-                timestamps.sort()
-
-                if len(timestamps) == 0:
-                    continue
-
-                # Build tag part of series path
-                if tag_columns:
-                    tag_part = ".".join(str(v) for v in tag_values)
-                else:
-                    tag_part = ""
-
-                tag_values_dict = dict(zip(tag_columns, tag_values)) if tag_columns else {}
-
-                for field_col in field_columns:
-                    if tag_part:
-                        series_path = f"{table_name}.{tag_part}.{field_col}"
-                    else:
-                        series_path = f"{table_name}.{field_col}"
-
-                    self.series_paths.append(series_path)
-
-                    # Fields in the same tag group share the same timestamp array
-                    self._timestamps_cache[series_path] = timestamps
-
-                    self.series_info[series_path] = {
-                        'length': len(timestamps),
-                        'min_time': int(timestamps[0]),
-                        'max_time': int(timestamps[-1]),
-                        'table_name': table_name,
-                        'column_name': field_col,
-                        'tag_columns': tag_columns,
-                        'tag_values': tag_values_dict,
-                    }
+                # No TAG columns: single group
+                self._register_tag_group(
+                    table_name, tag_columns, (),
+                    field_columns, all_times
+                )
 
         if not self.series_paths:
             raise ValueError("No valid numeric series found in TsFile")
+
+    def _register_tag_group(
+        self, table_name: str, tag_columns: List[str],
+        tag_values: tuple, field_columns: List[str], timestamps: np.ndarray
+    ):
+        """Register all field series for a given table + tag group."""
+        timestamps = np.sort(timestamps)
+
+        if len(timestamps) == 0:
+            return
+
+        if tag_columns:
+            tag_part = ".".join(str(v) for v in tag_values)
+        else:
+            tag_part = ""
+
+        tag_values_dict = dict(zip(tag_columns, tag_values)) if tag_columns else {}
+
+        for field_col in field_columns:
+            if tag_part:
+                series_path = f"{table_name}.{tag_part}.{field_col}"
+            else:
+                series_path = f"{table_name}.{field_col}"
+
+            self.series_paths.append(series_path)
+            self._timestamps_cache[series_path] = timestamps
+            self.series_info[series_path] = {
+                'length': len(timestamps),
+                'min_time': int(timestamps[0]),
+                'max_time': int(timestamps[-1]),
+                'table_name': table_name,
+                'column_name': field_col,
+                'tag_columns': tag_columns,
+                'tag_values': tag_values_dict,
+            }
 
     def get_all_series(self) -> List[str]:
         return self.series_paths.copy()
@@ -211,41 +236,14 @@ class TsFileReader:
         start_time = int(timestamps[start])
         end_time = int(timestamps[end - 1])
 
-        tag_values = info['tag_values']
-        tag_columns = info['tag_columns']
-
-        # Build query columns: TAG columns (for filtering) + data column
-        if tag_columns:
-            query_cols = tag_columns + [info['column_name']]
-        else:
-            query_cols = [info['column_name']]
-
-        with self._reader.query_table(
-            info['table_name'], query_cols,
-            start_time=start_time, end_time=end_time
-        ) as result_set:
-            data_list = []
-            batch_size = 65536
-            while True:
-                df = result_set.read_data_frame(max_row_num=batch_size)
-                if df.empty:
-                    break
-
-                if tag_values:
-                    mask = pd.Series(True, index=df.index)
-                    for tag_col, tag_val in tag_values.items():
-                        mask = mask & (df[tag_col] == tag_val)
-                    df = df[mask]
-
-                if not df.empty:
-                    data_list.append(df[info['column_name']].astype(float).values)
-
-                if len(df) < batch_size:
-                    break
-
-            if data_list:
-                return np.concatenate(data_list).tolist()
-            return []
+        _, vals = self._read_arrow(
+            info['table_name'],
+            [info['column_name']],
+            info['tag_columns'],
+            info['tag_values'],
+            start_time, end_time,
+        )
+        return vals[info['column_name']].tolist()
 
     def read_series_by_time_range(
         self, series_path: str, start_time: int, end_time: int
@@ -260,44 +258,93 @@ class TsFileReader:
             raise ValueError(f"Series not found: {series_path}")
 
         info = self.series_info[series_path]
-        tag_values = info['tag_values']
-        tag_columns = info['tag_columns']
+        ts_arr, field_vals = self._read_arrow(
+            info['table_name'],
+            [info['column_name']],
+            info['tag_columns'],
+            info['tag_values'],
+            start_time, end_time,
+        )
+        if len(ts_arr) > 0:
+            return ts_arr, field_vals[info['column_name']]
+        return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
 
+    def read_multi_series_by_time_range(
+        self,
+        table_name: str,
+        field_columns: List[str],
+        tag_columns: List[str],
+        tag_values: Dict[str, str],
+        start_time: int,
+        end_time: int,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """
+        Read multiple field columns from the same table+tag group in one query.
+
+        Returns:
+            (timestamps_array, {field_name: values_array})
+        """
+        return self._read_arrow(
+            table_name, field_columns, tag_columns, tag_values,
+            start_time, end_time,
+        )
+
+    def _read_arrow(
+        self,
+        table_name: str,
+        field_columns: List[str],
+        tag_columns: List[str],
+        tag_values: Dict[str, str],
+        start_time: int,
+        end_time: int,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """
+        Core Arrow batch reader: read one or more field columns from a
+        single table+tag group via query_table_batch + read_arrow_batch.
+
+        Returns:
+            (timestamps_array, {field_name: values_array})
+        """
         if tag_columns:
-            query_cols = tag_columns + [info['column_name']]
+            query_cols = tag_columns + field_columns
         else:
-            query_cols = [info['column_name']]
+            query_cols = list(field_columns)
 
-        with self._reader.query_table(
-            info['table_name'], query_cols,
-            start_time=start_time, end_time=end_time
-        ) as result_set:
-            ts_list = []
-            val_list = []
-            batch_size = 65536
+        ts_list = []
+        field_lists = {fc: [] for fc in field_columns}
+
+        with self._reader.query_table_batch(
+            table_name, query_cols,
+            start_time=start_time, end_time=end_time, batch_size=65536
+        ) as rs:
             while True:
-                df = result_set.read_data_frame(max_row_num=batch_size)
-                if df.empty:
+                arrow_table = rs.read_arrow_batch()
+                if arrow_table is None:
                     break
-
-                time_col = 'Time' if 'Time' in df.columns else 'time'
 
                 if tag_values:
-                    mask = pd.Series(True, index=df.index)
+                    mask = None
                     for tag_col, tag_val in tag_values.items():
-                        mask = mask & (df[tag_col] == tag_val)
-                    df = df[mask]
+                        col_mask = pc.equal(arrow_table.column(tag_col), tag_val)
+                        mask = col_mask if mask is None else pc.and_(mask, col_mask)
+                    arrow_table = arrow_table.filter(mask)
 
-                if not df.empty:
-                    ts_list.append(df[time_col].values.astype(np.int64))
-                    val_list.append(df[info['column_name']].astype(float).values)
+                if arrow_table.num_rows > 0:
+                    ts_list.append(arrow_table.column('time').to_numpy())
+                    for fc in field_columns:
+                        field_lists[fc].append(
+                            arrow_table.column(fc).to_numpy().astype(np.float64)
+                        )
 
-                if len(df) < batch_size:
-                    break
-
-            if ts_list:
-                return np.concatenate(ts_list), np.concatenate(val_list)
-            return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
+        if ts_list:
+            return (
+                np.concatenate(ts_list).astype(np.int64),
+                {fc: np.concatenate(field_lists[fc]) for fc in field_columns},
+            )
+        return (
+            np.array([], dtype=np.int64),
+            {fc: np.array([], dtype=np.float64) for fc in field_columns},
+        )
 
     # only used in TsFileDataset now [2026.2]
     def cache_series_data(self, series_path: str):

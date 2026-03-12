@@ -8,6 +8,7 @@ stored in TsFile format. Supports:
 """
 
 import os
+from collections import defaultdict
 from typing import List, Dict, Union, Optional, Tuple
 from datetime import datetime
 import numpy as np
@@ -183,9 +184,24 @@ class Timeseries:
             start, stop, step = key.indices(length)
             if start >= stop:
                 return np.array([], dtype=np.float64)
-            start_ts = int(self._timestamps[start])
-            end_ts = int(self._timestamps[stop - 1])
-            _, vals = self._query_time_range(start_ts, end_ts)
+
+            # Get exact timestamps for the requested rows
+            requested_ts = self._timestamps[start:stop]
+            if len(requested_ts) == 0:
+                return np.array([], dtype=np.float64)
+
+            # Query by time range, then filter to exact timestamps
+            start_ts = int(requested_ts[0])
+            end_ts = int(requested_ts[-1])
+            ts_arr, vals = self._query_time_range(start_ts, end_ts)
+
+            # Create a lookup map: timestamp -> value for O(1) access
+            # Use searchsorted for efficient matching since both arrays are sorted
+            ts_to_val = dict(zip(ts_arr, vals))
+
+            # Get values in exact requested order
+            vals = np.array([ts_to_val.get(int(ts), np.nan) for ts in requested_ts])
+
             if step != 1:
                 vals = vals[::step]
             return vals
@@ -290,29 +306,67 @@ class _LocIndexer:
         return start_time, end_time, series_names
 
     def _query_aligned(self, start_time: int, end_time: int, series_names: List[str]):
-        """Query and align multiple series, return (timestamps, values)."""
-        all_timestamps = set()
-        series_data = {}
+        """Query and align multiple series using batched Arrow reads."""
+        # Group series by (reader_id, table_name, tag_tuple) for batch queries.
+        # Each group can be fetched with a single query_table_batch call.
+        groups = defaultdict(list)  # key -> [(col_idx, field_name, series_name, reader, info)]
 
-        for name in series_names:
-            ts_obj = self._df._get_timeseries(name)
-            ts_arr, val_arr = ts_obj._query_time_range(start_time, end_time)
-            series_data[name] = (ts_arr, val_arr)
-            all_timestamps.update(ts_arr.tolist())
+        for col_idx, name in enumerate(series_names):
+            entries = self._df._series_map[name]
+            for reader, info in entries:
+                if info['max_time'] < start_time or info['min_time'] > end_time:
+                    continue
+                key = (id(reader), info['table_name'],
+                       tuple(sorted(info['tag_values'].items())))
+                groups[key].append((col_idx, info['column_name'], name, reader, info))
 
-        if not all_timestamps:
+        # Fetch data: one query per group
+        series_data = {}  # series_name -> (ts_arr, val_arr)
+
+        for key, entries in groups.items():
+            reader = entries[0][3]
+            info = entries[0][4]
+            field_columns = list(dict.fromkeys(e[1] for e in entries))  # dedupe, keep order
+
+            ts_arr, field_vals = reader.read_multi_series_by_time_range(
+                info['table_name'], field_columns,
+                info['tag_columns'], info['tag_values'],
+                start_time, end_time,
+            )
+
+            for _col_idx, field_name, name, _, _ in entries:
+                if name in series_data:
+                    # Series spans multiple readers: merge
+                    prev_ts, prev_val = series_data[name]
+                    merged_ts = np.concatenate([prev_ts, ts_arr])
+                    merged_val = np.concatenate([prev_val, field_vals[field_name]])
+                    sort_idx = np.argsort(merged_ts, kind='mergesort')
+                    merged_ts = merged_ts[sort_idx]
+                    merged_val = merged_val[sort_idx]
+                    _, unique_idx = np.unique(merged_ts, return_index=True)
+                    series_data[name] = (merged_ts[unique_idx], merged_val[unique_idx])
+                else:
+                    series_data[name] = (ts_arr, field_vals[field_name])
+
+        # Collect unique timestamps using numpy
+        all_ts_arrays = [data[0] for data in series_data.values() if len(data[0]) > 0]
+        if not all_ts_arrays:
             return (np.array([], dtype=np.int64),
                     np.array([]).reshape(0, len(series_names)))
 
-        sorted_timestamps = np.array(sorted(all_timestamps), dtype=np.int64)
-        ts_index = {int(t): i for i, t in enumerate(sorted_timestamps)}
+        sorted_timestamps = np.unique(np.concatenate(all_ts_arrays))
 
+        # Build result matrix using np.searchsorted for vectorized alignment
         result = np.full((len(sorted_timestamps), len(series_names)), np.nan)
 
         for col_idx, name in enumerate(series_names):
+            if name not in series_data:
+                continue
             ts_arr, val_arr = series_data[name]
-            for t, v in zip(ts_arr, val_arr):
-                result[ts_index[int(t)], col_idx] = v
+            if len(ts_arr) == 0:
+                continue
+            indices = np.searchsorted(sorted_timestamps, ts_arr)
+            result[indices, col_idx] = val_arr
 
         return sorted_timestamps, result
 
