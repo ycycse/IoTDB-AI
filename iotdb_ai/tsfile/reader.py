@@ -7,6 +7,7 @@ Install: pip install tsfile
 """
 
 import os
+import sys
 from typing import List, Dict, Optional, Tuple
 import numpy as np
 import pyarrow.compute as pc
@@ -81,7 +82,10 @@ class TsFileReader:
         self.series_paths = []
         table_names = list(table_schemas.keys())
 
-        for table_name in table_names:
+        # Progress tracking
+        total_rows = 0
+
+        for ti, table_name in enumerate(table_names):
             table_schema = self._reader.get_table_schema(table_name)
 
             tag_columns = []
@@ -112,9 +116,20 @@ class TsFileReader:
                     arrow_table = rs.read_arrow_batch()
                     if arrow_table is None:
                         break
+                    batch_rows = arrow_table.num_rows
+                    total_rows += batch_rows
                     time_arrays.append(arrow_table.column('time').to_numpy())
                     for tc in tag_columns:
                         tag_arrays[tc].append(arrow_table.column(tc).to_numpy())
+
+                    if self.show_progress:
+                        sys.stderr.write(
+                            f"\rReading TsFile metadata: "
+                            f"table {ti + 1}/{len(table_names)} "
+                            f"[{table_name}] "
+                            f"({total_rows:,} rows)"
+                        )
+                        sys.stderr.flush()
 
             if not time_arrays:
                 continue
@@ -157,6 +172,16 @@ class TsFileReader:
                     table_name, tag_columns, (),
                     field_columns, all_times
                 )
+
+        if self.show_progress and total_rows > 0:
+            sys.stderr.write(
+                f"\rReading TsFile metadata: "
+                f"{len(table_names)} table(s), "
+                f"{total_rows:,} rows, "
+                f"{len(self.series_paths)} series "
+                f"... done\n"
+            )
+            sys.stderr.flush()
 
         if not self.series_paths:
             raise ValueError("No valid numeric series found in TsFile")

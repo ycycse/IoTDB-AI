@@ -8,6 +8,7 @@ stored in TsFile format. Supports:
 """
 
 import os
+import sys
 from collections import defaultdict
 from typing import List, Dict, Union, Optional, Tuple
 from datetime import datetime
@@ -456,12 +457,31 @@ class TsFileDataFrame:
             return file_path, ReaderClass(file_path, show_progress=False)
 
         num_workers = min(len(self._paths), os.cpu_count() or 4)
+        total = len(self._paths)
         with ThreadPoolExecutor(max_workers=num_workers) as executor:
             futures = {executor.submit(_open_file, p): p for p in self._paths}
             results = {}
+            done_count = 0
             for future in as_completed(futures):
                 file_path, reader = future.result()
                 results[file_path] = reader
+                done_count += 1
+                if self._show_progress:
+                    sys.stderr.write(
+                        f"\rLoading TsFile shards: "
+                        f"{done_count}/{total}"
+                    )
+                    sys.stderr.flush()
+
+        if self._show_progress and total > 0:
+            total_series = sum(len(r.series_paths) for r in results.values())
+            sys.stderr.write(
+                f"\rLoading TsFile shards: "
+                f"{total}/{total} "
+                f"({total_series} series) "
+                f"... done\n"
+            )
+            sys.stderr.flush()
 
         # Register in original path order to keep series ordering deterministic
         for file_path in self._paths:
