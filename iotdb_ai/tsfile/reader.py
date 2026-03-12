@@ -144,7 +144,7 @@ class TsFileReader:
                         tuple(all_tags[tc][i] for tc in tag_columns)
                         for i in range(n)
                     ]
-                    unique_tuples = list(set(tag_tuples))
+                    unique_tuples = list(dict.fromkeys(tag_tuples))
                     for ut in unique_tuples:
                         mask = np.array([t == ut for t in tag_tuples], dtype=bool)
                         self._register_tag_group(
