@@ -16,6 +16,18 @@
 - 📦 **多文件支持**：自动处理多个 TsFile 文件
 - ✨ **官方支持**：使用 Apache TsFile 官方 Python 包，兼容性最佳
 
+### TsFileDataFrame - 懒加载时序数据分析视图
+
+对多个 TsFile 文件提供统一的 DataFrame 式访问接口，支持数组式索引和时间对齐查询。
+
+**核心优势：**
+- 📂 **多文件统一视图**：自动合并多个 TsFile 中的同名序列，透明处理跨文件数据
+- ⚡ **懒加载**：仅在查询时读取数据，大幅减少内存占用
+- 🔗 **多文件并行加载**：多文件场景下自动并行读取元数据，加速初始化
+- 🎯 **灵活索引**：支持按序号、名称、切片、列表等多种方式访问序列
+- 📊 **时间对齐查询**：通过 `.loc` 实现多序列时间对齐，自动填充 NaN
+- 🖨️ **友好展示**：内置格式化打印，支持截断展示和全量展示
+
 ## 📦 安装
 
 ```bash
@@ -141,6 +153,156 @@ TsFileDataset(
   - `input_seq`: torch.Tensor, shape `(seq_len,)`
   - `target_seq`: torch.Tensor, shape `(pred_len,)`
 
+### TsFileDataFrame
+
+```python
+TsFileDataFrame(
+    paths: Union[str, List[str]],  # TsFile 文件路径、路径列表或目录路径
+    show_progress: bool = True,    # 是否显示加载进度
+)
+```
+
+**属性：**
+- `timeseries` -> `List[dict]`: 所有序列的元信息列表，每项包含 `ts_name`、`start_time`、`end_time`、`count`
+- `loc` -> `_LocIndexer`: 时间对齐查询索引器
+
+**方法：**
+- `__len__()`: 返回序列总数
+- `__getitem__(key)`: 按索引(int)、名称(str)、切片(slice)或列表(list)访问序列
+- `list_timeseries(path_prefix="")`: 按前缀过滤序列名称
+- `close()`: 关闭所有底层文件句柄
+- 支持 `with` 上下文管理器
+
+### Timeseries
+
+由 `TsFileDataFrame[...]` 返回的单条时间序列对象。
+
+**属性：**
+- `name` -> `str`: 序列完整路径
+- `timestamps` -> `np.ndarray`: 毫秒时间戳数组
+- `stats` -> `dict`: 包含 `start_time`、`end_time`、`count`
+
+**方法：**
+- `__len__()`: 返回数据点数量
+- `__getitem__(key)`: 行索引访问，支持 `ts[20]`（单值）和 `ts[20:100]`（切片，返回 np.ndarray）
+
+### AlignedTimeseries
+
+由 `.loc[...]` 返回的时间对齐查询结果。
+
+**属性：**
+- `timestamps` -> `np.ndarray`: 对齐后的毫秒时间戳
+- `values` -> `np.ndarray`: shape `(rows, cols)` 的值矩阵，缺失值为 NaN
+- `series_names` -> `List[str]`: 列对应的序列名称
+- `shape` -> `tuple`: values 的形状
+
+**方法：**
+- `__len__()`: 返回行数
+- `__getitem__(key)`: 索引访问 values，支持 `result[i]` 和 `result[i, j]`
+- `show(max_rows=None)`: 格式化打印表格，可指定最大行数
+
+### TsFileDataFrame 使用
+
+#### 基本使用
+
+```python
+from iotdb_ai import TsFileDataFrame
+
+# 从单个文件创建
+df = TsFileDataFrame("data/sensor_data.tsfile")
+
+# 从多个文件创建（同名序列自动合并）
+df = TsFileDataFrame([
+    "data/2024-01.tsfile",
+    "data/2024-02.tsfile",
+])
+
+# 从目录创建（自动扫描目录下所有 .tsfile 文件）
+df = TsFileDataFrame("data/")
+
+# 查看概览
+print(df)
+# TsFileDataFrame(5 time series, 2 files)
+#      ts_name            start_time              end_time  count
+#  0   weather.Beijing.temperature   2024-01-01 00:00:00   2024-06-30 23:00:00   4344
+#  1   weather.Beijing.humidity      2024-01-01 00:00:00   2024-06-30 23:00:00   4344
+#  ...
+```
+
+#### 访问单条时间序列
+
+```python
+# 按索引访问
+ts = df[0]              # 第一条序列
+ts = df[-1]             # 最后一条序列
+
+# 按名称访问
+ts = df['weather.Beijing.humidity']
+
+# 查看序列信息
+print(ts)               # Timeseries('weather.Beijing.humidity', count=4344, ...)
+print(len(ts))          # 4344
+print(ts.stats)         # {'start_time': ..., 'end_time': ..., 'count': 4344}
+
+# 行索引访问数据
+val = ts[0]             # 第一个值
+vals = ts[100:200]      # 第 100~199 行的值（返回 np.ndarray）
+```
+
+#### 批量访问序列
+
+```python
+# 切片
+series_list = df[1:3]       # 返回 List[Timeseries]
+
+# 列表索引
+series_list = df[[0, 2, 4]] # 返回 List[Timeseries]
+
+# 列出满足前缀的序列名
+names = df.list_timeseries("weather.Beijing")
+```
+
+#### 时间对齐查询 (.loc)
+
+```python
+# 按时间范围 + 序列名查询，返回 AlignedTimeseries
+result = df.loc[
+    1704067200000:1704153600000,       # 时间范围（毫秒时间戳）
+    ['weather.Beijing.temperature',
+     'weather.Beijing.humidity']
+]
+
+# 也支持按序列索引号
+result = df.loc[1704067200000:1704153600000, [0, 1]]
+
+print(result)
+# AlignedTimeseries(24 rows, 2 series)
+#            timestamp  weather.Beijing.temperature  weather.Beijing.humidity
+#  2024-01-01 00:00:00                        -2.50                    45.00
+#  2024-01-01 01:00:00                        -3.10                    47.20
+#  ...
+
+# 访问底层数据
+result.timestamps   # np.ndarray, 毫秒时间戳
+result.values       # np.ndarray, shape (rows, cols)
+result.series_names # ['weather.Beijing.temperature', 'weather.Beijing.humidity']
+result[0]           # 第一行所有列的值
+result[0, 1]        # 第一行第二列的值
+
+# 控制显示行数
+result.show()       # 显示全部行
+result.show(50)     # 显示前 50 行
+```
+
+#### 上下文管理器
+
+```python
+with TsFileDataFrame("data/sensor_data.tsfile") as df:
+    ts = df[0]
+    vals = ts[:100]
+# 自动关闭文件句柄
+```
+
 ## 🎓 示例
 
 查看 `examples/` 目录获取更多示例：
@@ -157,7 +319,12 @@ TsFileDataset(
    - 高效的索引结构（二分查找 + 前缀和）
    - 支持懒加载和预加载模式
 
-2. **TsFileReader** (`iotdb_ai/tsfile/reader.py`)
+2. **TsFileDataFrame** (`iotdb_ai/tsfile/dataframe.py`)
+   - 多文件统一视图，DataFrame 式访问接口
+   - 时间对齐查询（`.loc`），自动填充 NaN
+   - 跨文件同名序列自动合并
+
+3. **TsFileReader** (`iotdb_ai/tsfile/reader.py`)
    - 底层 TsFile 读取器
    - 双模式：快速解析 + IoTDB 官方库回退
    - 优化的批量读取
@@ -192,9 +359,9 @@ flake8 iotdb_ai/
 
 ## 📝 未来规划
 
-- [ ] 多变量时间序列支持
-- [ ] 时间范围过滤
-- [ ] 序列名称/模式过滤
+- [x] 多变量时间序列支持
+- [x] 时间范围过滤
+- [x] 序列名称/模式过滤
 - [ ] 数据增强功能
 - [ ] 更多预训练模型
 - [ ] 分布式训练支持
