@@ -196,12 +196,13 @@ class Timeseries:
             end_ts = int(requested_ts[-1])
             ts_arr, vals = self._query_time_range(start_ts, end_ts)
 
-            # Create a lookup map: timestamp -> value for O(1) access
-            # Use searchsorted for efficient matching since both arrays are sorted
-            ts_to_val = dict(zip(ts_arr, vals))
-
-            # Get values in exact requested order
-            vals = np.array([ts_to_val.get(int(ts), np.nan) for ts in requested_ts])
+            # Vectorized alignment: both ts_arr and requested_ts are sorted
+            result = np.full(len(requested_ts), np.nan)
+            if len(ts_arr) > 0:
+                indices = np.searchsorted(ts_arr, requested_ts)
+                valid = (indices < len(ts_arr)) & (ts_arr[np.minimum(indices, len(ts_arr) - 1)] == requested_ts)
+                result[valid] = vals[indices[valid]]
+            vals = result
 
             if step != 1:
                 vals = vals[::step]
