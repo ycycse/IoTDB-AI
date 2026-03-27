@@ -500,11 +500,17 @@ class TsFileDataFrame:
     def _build_merged_info(self, series_path: str):
         """Merge timestamps and metadata from all readers for a given series."""
         entries = self._series_map[series_path]
+        # Use first entry for structural metadata (table/tag/field are identical across files)
+        _, first_info = entries[0]
 
         if len(entries) == 1:
             reader, info = entries[0]
             self._merged_timestamps[series_path] = reader._timestamps_cache[series_path]
             self._merged_info[series_path] = {
+                'table_name': info['table_name'],
+                'tag_columns': info['tag_columns'],
+                'tag_values': info['tag_values'],
+                'field': info['column_name'],
                 'min_time': info['min_time'],
                 'max_time': info['max_time'],
                 'count': info['length'],
@@ -517,6 +523,10 @@ class TsFileDataFrame:
             merged.sort()
             self._merged_timestamps[series_path] = merged
             self._merged_info[series_path] = {
+                'table_name': first_info['table_name'],
+                'tag_columns': first_info['tag_columns'],
+                'tag_values': first_info['tag_values'],
+                'field': first_info['column_name'],
                 'min_time': int(merged[0]),
                 'max_time': int(merged[-1]),
                 'count': len(merged),
@@ -530,12 +540,16 @@ class TsFileDataFrame:
         result = []
         for name in self._series_list:
             info = self._merged_info[name]
-            result.append({
-                'ts_name': name,
+            entry = {
+                'table': info['table_name'],
+                'field': info['field'],
                 'start_time': _format_timestamp(info['min_time']),
                 'end_time': _format_timestamp(info['max_time']),
                 'count': info['count'],
-            })
+            }
+            for col in info['tag_columns']:
+                entry[col] = info['tag_values'].get(col, '')
+            result.append(entry)
         return result
 
     def list_timeseries(self, path_prefix: str = "") -> List[str]:
@@ -545,7 +559,56 @@ class TsFileDataFrame:
         return [name for name in self._series_list
                 if name.startswith(prefix) or name == path_prefix]
 
-    def _get_timeseries(self, name: str) -> Timeseries:
+    def metadata(self):
+        """
+        Return metadata for all time series as a pandas DataFrame.
+
+        Each row represents one time series. Columns are:
+          - series_path : full dotted path (table[.tag_values...].field)
+          - table       : TsFile table name
+          - <tag_col>   : one column per tag column, filled with the tag value
+                          (empty string if this series has no such tag)
+          - field       : measurement / field column name
+          - start_time  : earliest timestamp (ms, int)
+          - end_time    : latest  timestamp (ms, int)
+          - count       : number of data points
+
+        The returned DataFrame can be used for arbitrary filtering, e.g.::
+
+            meta = tsdf.metadata()
+            # series from a specific table
+            meta[meta['table'] == 'weather']
+            # series within a time range
+            meta[meta['start_time'] < some_ts]
+            # filter by tag value (if 'location' tag exists)
+            meta[meta['location'] == 'Beijing']
+
+        Returns:
+            pandas.DataFrame
+        """
+        import pandas as pd
+
+        tag_cols = self._collect_tag_columns()
+        fixed_cols = ['series_path', 'table'] + tag_cols + ['field', 'start_time', 'end_time', 'count']
+
+        rows = []
+        for name in self._series_list:
+            info = self._merged_info[name]
+            row = {
+                'series_path': name,
+                'table': info['table_name'],
+                'field': info['field'],
+                'start_time': info['min_time'],
+                'end_time': info['max_time'],
+                'count': info['count'],
+            }
+            for tc in tag_cols:
+                row[tc] = info['tag_values'].get(tc, '')
+            rows.append(row)
+
+        return pd.DataFrame(rows, columns=fixed_cols)
+
+    def _get_timeseries(self, name: str) -> 'Timeseries':
         """Internal helper to create a Timeseries object."""
         return Timeseries(name, self._series_map[name], self._merged_timestamps[name])
 
@@ -595,6 +658,15 @@ class TsFileDataFrame:
     def loc(self):
         return _LocIndexer(self)
 
+    def _collect_tag_columns(self) -> List[str]:
+        """Return ordered list of all unique tag column names across all series."""
+        seen = {}
+        for name in self._series_list:
+            for col in self._merged_info[name]['tag_columns']:
+                if col not in seen:
+                    seen[col] = True
+        return list(seen.keys())
+
     def _format_table(self, indices=None, max_rows=20) -> str:
         if indices is None:
             indices = range(len(self._series_list))
@@ -609,45 +681,63 @@ class TsFileDataFrame:
             show_indices = indices
             truncated = False
 
+        # Determine which tag columns exist across shown rows
+        tag_cols = self._collect_tag_columns()
+
         rows = []
         for idx in show_indices:
             name = self._series_list[idx]
             info = self._merged_info[name]
-            rows.append({
+            row = {
                 'index': idx,
-                'ts_name': name,
+                'table': info['table_name'],
+                'field': info['field'],
                 'start_time': _format_timestamp(info['min_time']),
                 'end_time': _format_timestamp(info['max_time']),
                 'count': info['count'],
-            })
+            }
+            for tc in tag_cols:
+                row[tc] = info['tag_values'].get(tc, '')
+            rows.append(row)
 
         if not rows:
             return "Empty TsFileDataFrame"
 
-        headers = ['', 'ts_name', 'start_time', 'end_time', 'count']
-        col_widths = [len(h) for h in headers]
-        for r in rows:
-            col_widths[0] = max(col_widths[0], len(str(r['index'])))
-            col_widths[1] = max(col_widths[1], len(r['ts_name']))
-            col_widths[2] = max(col_widths[2], len(r['start_time']))
-            col_widths[3] = max(col_widths[3], len(r['end_time']))
-            col_widths[4] = max(col_widths[4], len(str(r['count'])))
+        # Build ordered headers: index, table, tag_cols..., field, start_time, end_time, count
+        fixed_headers = ['', 'table'] + tag_cols + ['field', 'start_time', 'end_time', 'count']
+        col_widths = {h: len(h) for h in fixed_headers}
+        col_widths[''] = max(len(str(r['index'])) for r in rows)
 
-        header_line = "  ".join(h.rjust(w) for h, w in zip(headers, col_widths))
+        for r in rows:
+            col_widths[''] = max(col_widths[''], len(str(r['index'])))
+            col_widths['table'] = max(col_widths['table'], len(r['table']))
+            col_widths['field'] = max(col_widths['field'], len(r['field']))
+            col_widths['start_time'] = max(col_widths['start_time'], len(r['start_time']))
+            col_widths['end_time'] = max(col_widths['end_time'], len(r['end_time']))
+            col_widths['count'] = max(col_widths['count'], len(str(r['count'])))
+            for tc in tag_cols:
+                col_widths[tc] = max(col_widths[tc], len(str(r[tc])))
+
+        header_line = "  ".join(h.rjust(col_widths[h]) for h in fixed_headers)
         lines = [header_line]
 
         half = len(rows) // 2 if truncated else len(rows)
         for i, r in enumerate(rows):
             if truncated and i == half:
                 lines.append("...")
-            line = "  ".join([
-                str(r['index']).rjust(col_widths[0]),
-                r['ts_name'].rjust(col_widths[1]),
-                r['start_time'].rjust(col_widths[2]),
-                r['end_time'].rjust(col_widths[3]),
-                str(r['count']).rjust(col_widths[4]),
-            ])
-            lines.append(line)
+            parts = [
+                str(r['index']).rjust(col_widths['']),
+                r['table'].rjust(col_widths['table']),
+            ]
+            for tc in tag_cols:
+                parts.append(str(r[tc]).rjust(col_widths[tc]))
+            parts += [
+                r['field'].rjust(col_widths['field']),
+                r['start_time'].rjust(col_widths['start_time']),
+                r['end_time'].rjust(col_widths['end_time']),
+                str(r['count']).rjust(col_widths['count']),
+            ]
+            lines.append("  ".join(parts))
 
         return "\n".join(lines)
 

@@ -35,6 +35,7 @@ TsFileDataFrame 围绕三个核心类型，对应从加载到读取的完整流�
 | 加载文件/目录 | `TsFileDataFrame(paths)` | `TsFileDataFrame` |
 | 序列总数 | `len(df)` | `int` |
 | 打印概况 | `print(df)` | 自动截断的表格 |
+| 元数据 DataFrame | `df.metadata()` | `pandas.DataFrame` |
 | 按前缀筛选序列名 | `df.list_timeseries("weather")` | `List[str]` |
 | 获取单条序列 | `df[0]`、`df["weather.Beijing.humidity"]` | `Timeseries` |
 | 获取多条序列 | `df[0:3]`、`df[[0, 2, 5]]` | `List[Timeseries]` |
@@ -95,6 +96,43 @@ len(df)                                  # 序列总数
 df.list_timeseries("weather")            # 按表名前缀筛选
 df.list_timeseries("weather.Beijing")    # 按标签前缀筛选
 ```
+
+`print(df)` 输出以结构化列展示每条序列的表名、标签值、物理量名称和时间范围，例如：
+
+```
+TsFileDataFrame(6 time series, 1 files)
+   table  location     field        start_time          end_time  count
+ weather   Beijing  humidity  2024-01-01 00:00  2024-01-01 23:55    288
+ weather   Beijing      temp  2024-01-01 00:00  2024-01-01 23:55    288
+ weather  Shanghai  humidity  2024-01-01 00:00  2024-01-01 23:55    288
+```
+
+### 元数据查询
+
+`df.metadata()` 以 pandas DataFrame 的形式返回所有序列的元信息，便于过滤和分析：
+
+```python
+meta = df.metadata()
+# 列：series_path | table | <tag列...> | field | start_time | end_time | count
+# start_time / end_time 为毫秒整数，方便数值比较
+
+# 按表名过滤
+meta[meta['table'] == 'weather']
+
+# 按标签值过滤
+meta[meta['location'] == 'Beijing']
+
+# 按物理量过滤
+meta[meta['field'] == 'temperature']
+
+# 按时间范围过滤（start_time / end_time 为毫秒 int）
+meta[meta['start_time'] < 1704067200000]
+
+# 复合条件：取所有北京的温度序列并按时间排序
+meta[(meta['location'] == 'Beijing') & (meta['field'] == 'temp')].sort_values('start_time')
+```
+
+tag 列数量根据数据动态生成，不同 TsFile schema 的列数会有所不同。
 
 ## 获取序列
 
@@ -192,7 +230,7 @@ loader = DataLoader(dataset, batch_size=16, shuffle=True)
 
 ## Series Path 命名规则
 
-TsFile 中的时间序列由 **表名 + 标签值 + 物理量** 唯一确定，映射为扁平字符串：
+TsFile 中的时间序列由 **表名 + 标签值 + 物理量** 唯一确定，映射为扁平字符串路径，用于索引访问：
 
 ```
 {table_name}.{tag_value_1}.{tag_value_2}...{field_column_name}
@@ -201,6 +239,8 @@ TsFile 中的时间序列由 **表名 + 标签值 + 物理量** 唯一确定，�
 示例：
 - `weather.Beijing.humidity` — 表: weather, 标签: Beijing, 物理量: humidity
 - `sensor.s1.pressure` — 表: sensor, 标签: s1, 物理量: pressure
+
+`print(df)` 和 `df.metadata()` 会将路径拆解为独立的表名、标签列、物理量列展示，便于阅读和过滤。
 
 ## 已知限制
 
