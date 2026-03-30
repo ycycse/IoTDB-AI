@@ -422,7 +422,30 @@ class TsFileDataFrame:
         self._merged_info: Dict[str, dict] = {}
         self._name_to_index: Dict[str, int] = {}
 
+        self._is_view = False
+        self._root = None
+
         self._load_metadata()
+
+    @classmethod
+    def _from_subset(cls, parent: 'TsFileDataFrame', series_names: List[str]) -> 'TsFileDataFrame':
+        """Create a lightweight view over a subset of series.
+
+        Shares readers, series_map, merged_timestamps, and merged_info
+        with the root. Does NOT own any readers and will not close them.
+        """
+        obj = object.__new__(cls)
+        obj._root = parent._root if parent._is_view else parent
+        obj._is_view = True
+        obj._paths = parent._paths
+        obj._readers = parent._readers
+        obj._series_map = parent._series_map
+        obj._merged_timestamps = parent._merged_timestamps
+        obj._merged_info = parent._merged_info
+        obj._show_progress = parent._show_progress
+        obj._series_list = list(series_names)
+        obj._name_to_index = {name: i for i, name in enumerate(series_names)}
+        return obj
 
     def _load_metadata(self):
         from iotdb_ai.tsfile.reader import TsFileReader
@@ -615,11 +638,22 @@ class TsFileDataFrame:
     def __getitem__(self, key):
         """
         Access time series by index, name, slice, or list.
+
         - tsdf[0] -> Timeseries
         - tsdf['weather.Beijing.humidity'] -> Timeseries
-        - tsdf[1:3] -> List[Timeseries]
-        - tsdf[[0, 1, 2]] -> List[Timeseries]
+        - tsdf[1:3] -> TsFileDataFrame (subset view)
+        - tsdf[[0, 1, 2]] -> TsFileDataFrame (subset view)
+        - tsdf[tsdf['start_time'] > xxx] -> TsFileDataFrame (subset view)
         """
+        # pandas boolean Series from metadata() filtering
+        try:
+            import pandas as pd
+            if isinstance(key, pd.Series) and key.dtype == bool:
+                selected_names = [self._series_list[i] for i in key.index[key]]
+                return TsFileDataFrame._from_subset(self, selected_names)
+        except ImportError:
+            pass
+
         if isinstance(key, (int, np.integer)):
             key = int(key)
             if key < 0:
@@ -630,16 +664,42 @@ class TsFileDataFrame:
             return self._get_timeseries(name)
 
         elif isinstance(key, str):
-            if key not in self._series_map:
-                raise KeyError(f"Series not found: {key}")
-            return self._get_timeseries(key)
+            # If the key matches a series name in this dataframe's subset, return Timeseries.
+            # Otherwise treat it as a metadata column name and return a pandas Series,
+            # mirroring the behaviour of metadata()[key] so that:
+            #   tsdf['ps_id'] == '10'  ->  boolean pd.Series
+            #   tsdf[tsdf['ps_id'] == '10']  ->  TsFileDataFrame (subset)
+            if key in self._name_to_index:
+                return self._get_timeseries(key)
+            # Check if it is a valid metadata column
+            valid_cols = {'table', 'field', 'start_time', 'end_time', 'count'}
+            valid_cols.update(self._collect_tag_columns())
+            if key in valid_cols:
+                import pandas as pd
+                if key == 'table':
+                    values = [self._merged_info[n]['table_name'] for n in self._series_list]
+                elif key == 'field':
+                    values = [self._merged_info[n]['field'] for n in self._series_list]
+                elif key == 'start_time':
+                    values = [self._merged_info[n]['min_time'] for n in self._series_list]
+                elif key == 'end_time':
+                    values = [self._merged_info[n]['max_time'] for n in self._series_list]
+                elif key == 'count':
+                    values = [self._merged_info[n]['count'] for n in self._series_list]
+                else:
+                    values = [self._merged_info[n]['tag_values'].get(key, '')
+                              for n in self._series_list]
+                return pd.Series(values, name=key)
+            raise KeyError(f"Series not found: '{key}'. "
+                           f"Use df.metadata() to see available metadata columns.")
 
         elif isinstance(key, slice):
             indices = list(range(*key.indices(len(self._series_list))))
-            return [self._get_timeseries(self._series_list[i]) for i in indices]
+            selected_names = [self._series_list[i] for i in indices]
+            return TsFileDataFrame._from_subset(self, selected_names)
 
         elif isinstance(key, list):
-            result = []
+            selected_names = []
             for k in key:
                 if not isinstance(k, (int, np.integer)):
                     raise TypeError(f"List index must contain integers, got {type(k)}")
@@ -648,8 +708,8 @@ class TsFileDataFrame:
                     idx = len(self._series_list) + idx
                 if idx < 0 or idx >= len(self._series_list):
                     raise IndexError(f"Index {k} out of range [0, {len(self._series_list)})")
-                result.append(self._get_timeseries(self._series_list[idx]))
-            return result
+                selected_names.append(self._series_list[idx])
+            return TsFileDataFrame._from_subset(self, selected_names)
 
         else:
             raise TypeError(f"Unsupported key type: {type(key)}")
@@ -743,20 +803,27 @@ class TsFileDataFrame:
 
     def __repr__(self):
         total = len(self._series_list)
-        header = f"TsFileDataFrame({total} time series, {len(self._paths)} files)\n"
+        if self._is_view:
+            root_total = len(self._root._series_list)
+            header = f"TsFileDataFrame({total} time series, subset of {root_total})\n"
+        else:
+            header = f"TsFileDataFrame({total} time series, {len(self._paths)} files)\n"
         return header + self._format_table()
 
     def __str__(self):
         return self.__repr__()
 
     def close(self):
+        if self._is_view:
+            return
         for reader in self._readers.values():
             reader.close()
         self._readers.clear()
 
     def __del__(self):
         try:
-            self.close()
+            if not getattr(self, '_is_view', False):
+                self.close()
         except:
             pass
 
