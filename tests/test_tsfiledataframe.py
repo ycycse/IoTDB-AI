@@ -182,18 +182,18 @@ class TestDataFrameGetItem:
         assert ts.name == tsdf_multi._series_list[-1]
 
     def test_getitem_slice(self, tsdf_multi):
-        from iotdb_ai.tsfile.dataframe import Timeseries
+        from iotdb_ai.tsfile.dataframe import TsFileDataFrame
         result = tsdf_multi[1:3]
-        assert isinstance(result, list)
+        assert isinstance(result, TsFileDataFrame)
         assert len(result) == 2
-        assert all(isinstance(ts, Timeseries) for ts in result)
+        assert result._is_view
 
     def test_getitem_list(self, tsdf_multi):
-        from iotdb_ai.tsfile.dataframe import Timeseries
+        from iotdb_ai.tsfile.dataframe import TsFileDataFrame
         result = tsdf_multi[[0, 2]]
-        assert isinstance(result, list)
+        assert isinstance(result, TsFileDataFrame)
         assert len(result) == 2
-        assert all(isinstance(ts, Timeseries) for ts in result)
+        assert result._is_view
 
     def test_getitem_slice_then_index(self, tsdf_multi):
         """tsdf[0:2][0] should return a Timeseries."""
@@ -204,10 +204,11 @@ class TestDataFrameGetItem:
         assert len(ts) > 0
 
     def test_getitem_slice_then_slice(self, tsdf_multi):
-        """tsdf[0:3][0:2] should return a sub-list of Timeseries."""
+        """tsdf[0:3][0:2] should return a sub-TsFileDataFrame."""
+        from iotdb_ai.tsfile.dataframe import TsFileDataFrame
         result = tsdf_multi[0:3]
         sub = result[0:2]
-        assert isinstance(sub, list)
+        assert isinstance(sub, TsFileDataFrame)
         assert len(sub) == 2
 
     def test_getitem_index_error(self, tsdf_multi):
@@ -414,3 +415,61 @@ class TestContextManager:
         from iotdb_ai.tsfile.dataframe import TsFileDataFrame
         with TsFileDataFrame([WEATHER_FILE], show_progress=False) as tsdf:
             assert len(tsdf) == 4
+
+
+# ---- Subset view ----
+
+class TestSubsetView:
+
+    def test_view_shares_readers(self, tsdf_multi):
+        sub = tsdf_multi[0:3]
+        assert sub._readers is tsdf_multi._readers
+
+    def test_view_close_does_not_close_readers(self, tsdf_multi):
+        sub = tsdf_multi[0:3]
+        sub.close()
+        # Parent's readers should still be intact
+        ts = tsdf_multi[0]
+        assert len(ts) > 0
+
+    def test_view_metadata(self, tsdf_multi):
+        sub = tsdf_multi[0:3]
+        meta = sub.metadata()
+        assert len(meta) == 3
+
+    def test_view_loc(self, tsdf_multi):
+        sub = tsdf_multi[0:4]  # weather series
+        name = sub._series_list[0]
+        info = sub._merged_info[name]
+        start = info['min_time']
+        end = start + 600000
+        result = sub.loc[start:end, [name]]
+        assert result.shape[0] > 0
+
+    def test_view_of_view_root(self, tsdf_multi):
+        """View of view should point _root to the original root."""
+        sub1 = tsdf_multi[0:6]
+        sub2 = sub1[0:3]
+        assert sub2._root is tsdf_multi
+
+    def test_view_repr(self, tsdf_multi):
+        sub = tsdf_multi[0:3]
+        r = repr(sub)
+        assert "3 time series" in r
+        assert "subset of 8" in r
+
+    def test_view_column_filter(self, tsdf_multi):
+        """tsdf[tsdf['table'] == 'weather'] should return a subset TsFileDataFrame."""
+        from iotdb_ai.tsfile.dataframe import TsFileDataFrame
+        sub = tsdf_multi[tsdf_multi['table'] == 'weather']
+        assert isinstance(sub, TsFileDataFrame)
+        assert sub._is_view
+        assert len(sub) == 4
+        # All series in subset should be weather
+        for name in sub._series_list:
+            assert name.startswith("weather.")
+
+    def test_view_list_timeseries(self, tsdf_multi):
+        sub = tsdf_multi[0:3]
+        names = sub.list_timeseries()
+        assert len(names) == 3
