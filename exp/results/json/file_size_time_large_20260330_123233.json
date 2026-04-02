@@ -1,0 +1,22 @@
+{
+  "_meta": {
+    "saved_at": "2026-03-30T04:32:33.106376+00:00",
+    "git_sha": "91fa41c",
+    "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:16:10) [GCC 11.2.0]",
+    "platform": "Linux-5.15.0-25-generic-x86_64-with-glibc2.35",
+    "experiment": "file_size",
+    "scales": [
+      "large"
+    ],
+    "shard_mode": "time"
+  },
+  "data": {
+    "large": {
+      "num_rows": 2500000,
+      "num_cells": 12500000,
+      "tsfile_bytes": 83419352,
+      "parquet_bytes": 26732141,
+      "arrow_ipc_bytes": 150023530
+    }
+  }
+}

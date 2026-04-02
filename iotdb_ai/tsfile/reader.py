@@ -45,6 +45,7 @@ class TsFileReader:
         self.series_info: Dict[str, dict] = {}
         self._timestamps_cache: Dict[str, np.ndarray] = {}
         self._series_data_cache: Dict[str, np.ndarray] = {}
+        self._single_tag_tables: Dict[str, bool] = {}  # table has ≤1 tag group
 
         self._cache_metadata()
 
@@ -141,9 +142,11 @@ class TsFileReader:
                 all_tags = {tc: np.concatenate(tag_arrays[tc]) for tc in tag_columns}
 
                 # Build a composite key for grouping
+                num_tag_groups = 0
                 if len(tag_columns) == 1:
                     tag_key = all_tags[tag_columns[0]]
                     unique_keys = np.unique(tag_key)
+                    num_tag_groups = len(unique_keys)
                     for uk in unique_keys:
                         mask = tag_key == uk
                         tag_values = (uk,) if not isinstance(uk, tuple) else uk
@@ -160,14 +163,18 @@ class TsFileReader:
                         for i in range(n)
                     ]
                     unique_tuples = list(dict.fromkeys(tag_tuples))
+                    num_tag_groups = len(unique_tuples)
                     for ut in unique_tuples:
                         mask = np.array([t == ut for t in tag_tuples], dtype=bool)
                         self._register_tag_group(
                             table_name, tag_columns, ut,
                             field_columns, all_times[mask]
                         )
+                # Skip tag filtering at query time when only one group exists
+                self._single_tag_tables[table_name] = (num_tag_groups <= 1)
             else:
                 # No TAG columns: single group
+                self._single_tag_tables[table_name] = True
                 self._register_tag_group(
                     table_name, tag_columns, (),
                     field_columns, all_times
@@ -330,7 +337,10 @@ class TsFileReader:
         Returns:
             (timestamps_array, {field_name: values_array})
         """
-        if tag_columns:
+        # Fast path: skip tag column I/O and filtering for single-device tables
+        skip_tag_filter = self._single_tag_tables.get(table_name, False)
+
+        if tag_columns and not skip_tag_filter:
             query_cols = tag_columns + field_columns
         else:
             query_cols = list(field_columns)
@@ -347,7 +357,7 @@ class TsFileReader:
                 if arrow_table is None:
                     break
 
-                if tag_values:
+                if tag_values and not skip_tag_filter:
                     mask = None
                     for tag_col, tag_val in tag_values.items():
                         col_mask = pc.equal(arrow_table.column(tag_col), tag_val)

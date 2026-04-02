@@ -5,19 +5,18 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="iotdb-ai",
-    version="0.1.0",
-    description="IoTDB AI Toolkit - High-performance time series machine learning toolkit",
+    version="0.1.3b1",
+    description="IoTDB AI Toolkit - High-performance time series data toolkit for IoTDB",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    author="IoTDB Community",
+    author="ycycse",
     author_email="dev@iotdb.apache.org",
-    url="https://github.com/apache/iotdb-ai",
+    url="https://github.com/ycycse/IoTDB-AI",
     packages=find_packages(exclude=["tests", "examples"]),
     python_requires=">=3.7",
     install_requires=[
-        "torch>=1.7.0",
         "numpy>=1.19.0",
-        "tsfile>=2.0.0",
+        "tsfile==2.2.1.dev0",
     ],
     extras_require={
         "dev": [

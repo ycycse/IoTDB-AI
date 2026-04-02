@@ -324,6 +324,7 @@ class _LocIndexer:
 
         # Fetch data: one query per group
         series_data = {}  # series_name -> (ts_arr, val_arr)
+        had_merge = False  # track if any cross-reader merge happened
 
         for key, entries in groups.items():
             reader = entries[0][3]
@@ -339,6 +340,7 @@ class _LocIndexer:
             for _col_idx, field_name, name, _, _ in entries:
                 if name in series_data:
                     # Series spans multiple readers: merge
+                    had_merge = True
                     prev_ts, prev_val = series_data[name]
                     merged_ts = np.concatenate([prev_ts, ts_arr])
                     merged_val = np.concatenate([prev_val, field_vals[field_name]])
@@ -350,7 +352,24 @@ class _LocIndexer:
                 else:
                     series_data[name] = (ts_arr, field_vals[field_name])
 
-        # Collect unique timestamps using numpy
+        if not series_data:
+            return (np.array([], dtype=np.int64),
+                    np.array([]).reshape(0, len(series_names)))
+
+        # Fast path: all series from a single group, no cross-reader merge.
+        # They share the same ts_arr object — skip union/NaN alignment.
+        if len(groups) == 1 and not had_merge:
+            ref_ts = next(iter(series_data.values()))[0]
+            if all(data[0] is ref_ts for data in series_data.values()):
+                result = np.empty((len(ref_ts), len(series_names)))
+                for col_idx, name in enumerate(series_names):
+                    if name in series_data:
+                        result[:, col_idx] = series_data[name][1]
+                    else:
+                        result[:, col_idx] = np.nan
+                return ref_ts, result
+
+        # General path: union timestamps and NaN-align across groups
         all_ts_arrays = [data[0] for data in series_data.values() if len(data[0]) > 0]
         if not all_ts_arrays:
             return (np.array([], dtype=np.int64),
